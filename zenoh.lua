@@ -95,11 +95,13 @@ local vs_wai_bitmask   = { [1] = "Router", [2] = "Peer", [4] = "Client" }
 local vs_enc_type      = { [0] = "Unit", [1] = "Z64", [2] = "ZBuf", [3] = "Reserved" }
 local vs_close_reason  = {
     [0] = "Generic",
-    [1] = "Expired",
-    [2] = "Full",
-    [3] = "Invalid",
-    [4] = "MaxSessions",
-    [5] = "MaxLinks",
+    [1] = "Unsupported",
+    [2] = "Invalid",
+    [3] = "MaxSessions",
+    [4] = "MaxLinks",
+    [5] = "Expired",
+    [6] = "Unresponsive",
+    [7] = "ConnectionToSelf",
 }
 local vs_consolidation = {
     [0] = "Auto", [1] = "None", [2] = "Monotonic", [3] = "Latest",
@@ -357,6 +359,35 @@ local stream_compress_from = {}
 -- (i.e. during plugin load), not inside any function — Wireshark registers extractors
 -- at load time.  The actual value is retrieved by calling f_tcp_stream() at dissect time.
 local f_tcp_stream = Field.new("tcp.stream")
+
+-- Clear every cross-packet / cross-stream table in place (preserve the table
+-- identities the closures above captured).
+local function clear_table(t)
+    for k in pairs(t) do t[k] = nil end
+end
+
+-- zenoh_proto.init runs once before each (re)dissection of a capture, including
+-- when a new file is opened. Without it, all the state tables above would carry
+-- ZIDs, resolved key expressions, request correlations, SN-gap and declaration
+-- state from a previously loaded capture into the next one.
+function zenoh_proto.init()
+    clear_table(stream_zid_table)
+    clear_table(keyexpr_table)
+    clear_table(packet_zid_cache)
+    clear_table(packet_keyexpr_cache)
+    clear_table(frag_table)
+    clear_table(packet_frag_cache)
+    clear_table(req_table)
+    clear_table(pkt_req_resp_cache)
+    clear_table(pkt_resp_req_cache)
+    clear_table(sn_state)
+    clear_table(pkt_sn_cache)
+    clear_table(decl_state)
+    clear_table(pkt_decl_cache)
+    clear_table(session_ver)
+    clear_table(stream_compress_init)
+    clear_table(stream_compress_from)
+end
 
 -- ──────────────────────────────────────────────────────────────
 -- 4.  Helper functions
