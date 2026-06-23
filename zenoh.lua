@@ -88,6 +88,16 @@ local vs_decl_id       = {
     [0x1A] = "D_FINAL",
 }
 local vs_scout_id      = { [0x01] = "SCOUT", [0x02] = "HELLO" }
+-- WebSocket frame opcodes (RFC 6455). zenoh-ts and other browser/JS clients carry
+-- Zenoh over a WebSocket link (ws://host:7447), so the TCP payload is WS-framed.
+local vs_ws_opcode     = {
+    [0x0] = "Continuation",
+    [0x1] = "Text",
+    [0x2] = "Binary",
+    [0x8] = "Close",
+    [0x9] = "Ping",
+    [0xA] = "Pong",
+}
 local vs_wai           = { [0] = "Router", [1] = "Peer", [2] = "Client" }
 -- WhatAmI as direct Rust enum repr (Router=0b001, Peer=0b010, Client=0b100).
 -- Used wherever the raw bitmask value is written to the wire (e.g. LinkState OAM body).
@@ -147,6 +157,13 @@ local F                = zenoh_proto.fields -- must assign all pf.*  values here
 pf.frame_len           = ProtoField.uint16("zenoh.frame_len",       "Frame Length",    base.DEC)
 pf.batch_header        = ProtoField.uint8( "zenoh.batch.header",    "Batch Header",    base.HEX)
 pf.batch_compressed    = ProtoField.bool(  "zenoh.batch.compressed","LZ4 Compressed",  8, {"Yes","No"}, 0x01)
+
+-- WebSocket framing (Zenoh carried over a ws:// link, e.g. zenoh-ts)
+pf.ws_fin              = ProtoField.bool(  "zenoh.ws.fin",     "WS FIN",            8, {"Set","Not set"}, 0x80)
+pf.ws_opcode           = ProtoField.uint8( "zenoh.ws.opcode",  "WS Opcode",  base.HEX, vs_ws_opcode, 0x0F)
+pf.ws_mask_flag        = ProtoField.bool(  "zenoh.ws.masked",  "WS Masked",         8, {"Yes","No"}, 0x80)
+pf.ws_payload_len      = ProtoField.uint32("zenoh.ws.payload_len", "WS Payload Length", base.DEC)
+pf.ws_mask_key         = ProtoField.bytes( "zenoh.ws.mask_key", "WS Masking Key")
 
 -- generic header/flags
 pf.header              = ProtoField.uint8("zenoh.header", "Header Byte", base.HEX)
@@ -355,6 +372,13 @@ local stream_compress_init = {}
 --   (bit 0: 1 = LZ4-compressed, 0 = sent uncompressed despite compression being enabled).
 local stream_compress_from = {}
 
+-- WebSocket transport detection per TCP stream.
+-- stream_ws[sk] = true  → this stream carries Zenoh inside WebSocket frames (no 2-byte
+--   batch-length prefix; each WS binary message is one un-prefixed batch).
+-- stream_ws[sk] = false → raw streamed Zenoh (2-byte LE length prefix per batch).
+-- Decided once from the first data seen on the stream, then cached for stability.
+local stream_ws            = {}
+
 -- Field extractor for tcp.stream.  Field.new MUST be called at the script top level
 -- (i.e. during plugin load), not inside any function — Wireshark registers extractors
 -- at load time.  The actual value is retrieved by calling f_tcp_stream() at dissect time.
@@ -387,6 +411,7 @@ function zenoh_proto.init()
     clear_table(session_ver)
     clear_table(stream_compress_init)
     clear_table(stream_compress_from)
+    clear_table(stream_ws)
 end
 
 -- ──────────────────────────────────────────────────────────────
@@ -2491,6 +2516,175 @@ local function dissect_hello(tvb, pinfo, tree, offset, hdr)
 end
 
 -- ──────────────────────────────────────────────────────────────
+-- 10.5  WebSocket transport (Zenoh carried over a ws:// link)
+-- ──────────────────────────────────────────────────────────────
+-- Browser/JS clients (zenoh-ts) and any WebSocket link connect with ws://host:7447.
+-- The TCP payload is then WebSocket frames (RFC 6455), and — crucially — the inner
+-- Zenoh batch has NO 2-byte length prefix: the WebSocket message boundary delimits
+-- the batch (the ws link is non-streamed, unlike tcp). So each WS binary message is
+-- dissected like a UDP datagram (whole payload = one batch, via dissect_zenoh_frame).
+
+-- XOR two bytes without relying on a bit library (not guaranteed in all Wireshark builds).
+local function byte_xor(a, b)
+    local r, bitv = 0, 1
+    for _ = 1, 8 do
+        local abit = a % 2
+        local bbit = b % 2
+        if abit ~= bbit then r = r + bitv end
+        a = math.floor(a / 2)
+        b = math.floor(b / 2)
+        bitv = bitv * 2
+    end
+    return r
+end
+
+-- Unmask a client→server WebSocket payload into a fresh ByteArray.
+local function ws_unmask(tvb, payload_off, payload_len, mask_off)
+    local m = {
+        tvb(mask_off, 1):uint(), tvb(mask_off + 1, 1):uint(),
+        tvb(mask_off + 2, 1):uint(), tvb(mask_off + 3, 1):uint(),
+    }
+    local out = ByteArray.new()
+    out:set_size(payload_len)
+    for i = 0, payload_len - 1 do
+        out:set_index(i, byte_xor(tvb(payload_off + i, 1):uint(), m[(i % 4) + 1]))
+    end
+    return out
+end
+
+-- A genuine Zenoh batch always starts with a transport message (IDs 0x00–0x07).
+local function ws_payload_is_zenoh(first_byte)
+    return (first_byte % 32) <= 0x07
+end
+
+-- Structurally validate that the buffer begins with a WebSocket frame whose payload
+-- looks like Zenoh (or is a WS control frame). Used once per stream to pick the mode.
+local function detect_ws_first(tvb)
+    local total = tvb:len()
+    if total < 2 then return false end
+    local b0 = tvb(0, 1):uint()
+    if b0 < 0x80 then return false end                    -- FIN must be set
+    if (math.floor(b0 / 16) % 8) ~= 0 then return false end -- RSV1-3 must be 0
+    local opcode  = b0 % 16
+    local is_data = (opcode == 0x0 or opcode == 0x1 or opcode == 0x2)
+    local is_ctrl = (opcode == 0x8 or opcode == 0x9 or opcode == 0xA)
+    if not (is_data or is_ctrl) then return false end
+
+    local b1     = tvb(1, 1):uint()
+    local masked = (b1 >= 0x80)
+    local len7   = b1 % 128
+    local hdr_len, payload_len = 2, len7
+    if len7 == 126 then
+        if total < 4 then return is_ctrl end
+        payload_len = tvb(2, 2):uint(); hdr_len = 4
+    elseif len7 == 127 then
+        if total < 10 then return is_ctrl end
+        payload_len = tvb(6, 4):uint(); hdr_len = 10
+    end
+    if is_ctrl then return true end
+    if payload_len == 0 then return false end             -- real Zenoh WS msgs are never empty
+
+    local payload_off = hdr_len + (masked and 4 or 0)
+    if payload_off >= total then return false end         -- can't peek the first byte yet
+    local first = tvb(payload_off, 1):uint()
+    if masked then first = byte_xor(first, tvb(hdr_len, 1):uint()) end
+    return ws_payload_is_zenoh(first)
+end
+
+-- Detect an HTTP WebSocket-upgrade handshake (start of a ws:// connection).
+local function looks_like_http(tvb)
+    if tvb:len() < 4 then return false end
+    local ok, s = pcall(function() return tvb(0, 4):string() end)
+    if not ok then return false end
+    return s == "GET " or s == "HTTP" or s == "POST" or s == "PUT " or s == "HEAD"
+end
+
+-- Dissect all WebSocket frames in this TCP segment, handing each binary/text/
+-- continuation payload to the no-prefix batch dissector. Requests TCP desegmentation
+-- when a frame spans segments.
+local function dissect_ws_stream(tvb, pinfo, root)
+    local total  = tvb:len()
+    local offset = 0
+    pinfo.cols.protocol:set("Zenoh/WS")
+
+    while offset < total do
+        if total - offset < 2 then
+            pinfo.desegment_offset = offset
+            pinfo.desegment_len    = DESEGMENT_ONE_MORE_SEGMENT
+            return
+        end
+
+        local b0     = tvb(offset, 1):uint()
+        local b1     = tvb(offset + 1, 1):uint()
+        local opcode = b0 % 16
+        local masked = (b1 >= 0x80)
+        local len7   = b1 % 128
+        local hdr_len, payload_len = 2, len7
+        if len7 == 126 then
+            if total - offset < 4 then
+                pinfo.desegment_offset = offset
+                pinfo.desegment_len    = DESEGMENT_ONE_MORE_SEGMENT
+                return
+            end
+            payload_len = tvb(offset + 2, 2):uint(); hdr_len = 4
+        elseif len7 == 127 then
+            if total - offset < 10 then
+                pinfo.desegment_offset = offset
+                pinfo.desegment_len    = DESEGMENT_ONE_MORE_SEGMENT
+                return
+            end
+            -- 64-bit length: low 32 bits are more than enough for any Zenoh batch.
+            payload_len = tvb(offset + 2, 4):uint() * 4294967296 + tvb(offset + 6, 4):uint()
+            hdr_len = 10
+        end
+
+        local mask_len = masked and 4 or 0
+        if total - offset < hdr_len + mask_len then
+            pinfo.desegment_offset = offset
+            pinfo.desegment_len    = DESEGMENT_ONE_MORE_SEGMENT
+            return
+        end
+        local mask_off    = offset + hdr_len
+        local payload_off = mask_off + mask_len
+        local frame_total = hdr_len + mask_len + payload_len
+        if total - offset < frame_total then
+            pinfo.desegment_offset = offset
+            pinfo.desegment_len    = frame_total - (total - offset)
+            return
+        end
+
+        local opname  = lookup(vs_ws_opcode, opcode)
+        local ws_tree = root:add(zenoh_proto, tvb(offset, frame_total),
+            string.format("WebSocket Frame: %s%s [%d bytes]",
+                opname, masked and " (masked)" or "", payload_len))
+        ws_tree:add(pf.ws_fin,         tvb(offset, 1))
+        ws_tree:add(pf.ws_opcode,      tvb(offset, 1))
+        ws_tree:add(pf.ws_mask_flag,   tvb(offset + 1, 1))
+        ws_tree:add(pf.ws_payload_len, tvb(offset + 1, hdr_len - 1), payload_len)
+        if masked then ws_tree:add(pf.ws_mask_key, tvb(mask_off, 4)) end
+
+        if (opcode == 0x0 or opcode == 0x1 or opcode == 0x2) and payload_len > 0 then
+            -- Data frame: the payload is one Zenoh batch (no length prefix).
+            if masked then
+                local ba   = ws_unmask(tvb, payload_off, payload_len, mask_off)
+                local ptvb = ba:tvb("Zenoh (unmasked)")
+                dissect_zenoh_frame(ptvb, pinfo, ws_tree, 0, ptvb:len())
+            else
+                dissect_zenoh_frame(tvb, pinfo, ws_tree, payload_off, payload_off + payload_len)
+            end
+        elseif opcode == 0x8 then
+            append_info(pinfo, "WS Close")
+        elseif opcode == 0x9 then
+            append_info(pinfo, "WS Ping")
+        elseif opcode == 0xA then
+            append_info(pinfo, "WS Pong")
+        end
+
+        offset = offset + frame_total
+    end
+end
+
+-- ──────────────────────────────────────────────────────────────
 -- 11.  Main dissector entry points
 -- ──────────────────────────────────────────────────────────────
 
@@ -2604,8 +2798,38 @@ function zenoh_proto.dissector(tvb, pinfo, tree)
 
     -- ── TCP  (with 2-byte LE frame-length prefix) ────────────
     if is_tcp then
+        local sk = get_stream_key(pinfo)
+
+        -- WebSocket-framed Zenoh (e.g. zenoh-ts over ws://host:7447). On such
+        -- streams the TCP payload is WebSocket frames and the inner batch has no
+        -- 2-byte length prefix. Decide the mode once per stream and cache it.
+        if looks_like_http(tvb) then
+            -- WebSocket upgrade handshake. Mark the stream as WS and show the
+            -- request/status line (we own the port, so do not hand off to HTTP —
+            -- that would let the builtin websocket dissector take over the data).
+            if not pinfo.visited then stream_ws[sk] = true end
+            local ok, line = pcall(function()
+                return tvb(0, math.min(total, 256)):string():match("^[^\r\n]*")
+            end)
+            local label = (ok and line) and line or "HTTP"
+            root:add(zenoh_proto, tvb(), "WebSocket Upgrade (HTTP): " .. label)
+            pinfo.cols.protocol:set("Zenoh/WS")
+            append_info(pinfo, "WebSocket upgrade: " .. label)
+            return total
+        end
+
+        local is_ws = stream_ws[sk]
+        if is_ws == nil then
+            is_ws = detect_ws_first(tvb)
+            if not pinfo.visited then stream_ws[sk] = is_ws end
+        end
+        if is_ws then
+            dissect_ws_stream(tvb, pinfo, root)
+            if tostring(pinfo.cols.info) == "" then pinfo.cols.info:set("Zenoh") end
+            return total
+        end
+
         local offset        = 0
-        local sk            = get_stream_key(pinfo)
         local compress_from = stream_compress_from[sk]  -- nil or OpenAck frame number
 
         while offset < total do
@@ -2727,6 +2951,14 @@ DissectorTable.get("udp.port"):add(7448, zenoh_proto)
 -- subsequent packets on that TCP connection / UDP 4-tuple to this dissector.
 
 local function zenoh_heuristic_tcp(tvb, pinfo, tree)
+    -- WebSocket-framed Zenoh (ws:// on a non-standard port, capture without the
+    -- HTTP handshake): recognise a WS frame whose payload is a Zenoh batch.
+    if detect_ws_first(tvb) then
+        zenoh_proto.dissector(tvb, pinfo, tree)
+        pinfo.conversation = zenoh_proto
+        return true
+    end
+
     -- Minimum: 2-byte LE frame-length prefix + 1-byte message header
     if tvb:len() < 3 then return false end
     local frame_len = tvb(0, 2):le_uint()
